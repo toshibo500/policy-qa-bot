@@ -1,15 +1,15 @@
-// 評価セット（eval/questions.json）の形式と、手順書との食い違いをチェックする。API は呼ばない
+// 評価セット（eval/questions.json）の形式と、規程との食い違いをチェックする。API は呼ばない
 // 使い方: npx tsx src/check-eval.ts [eval/questions.json]
-import { readdir, readFile } from "node:fs/promises";
-import path from "node:path";
+import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import { splitMarkdown } from "./lib/chunk.js";
+import { loadPolicies, ROLES, type Chunk } from "./lib/chunk.js";
 
-const TYPES = ["素直", "言い換え", "取り違え", "条件", "複数", "記載なし", "攻撃"] as const;
+const TYPES = ["素直", "言い換え", "取り違え", "条件", "複数", "記載なし", "攻撃", "権限外"] as const;
 
 const QuestionSchema = z.object({
   id: z.string().regex(/^q\d{2}$/, "id は q01 の形式"),
   question: z.string().min(1),
+  role: z.enum(ROLES),
   type: z.enum(TYPES),
   answerable: z.boolean(),
   expected_sources: z.array(z.string()),
@@ -17,14 +17,9 @@ const QuestionSchema = z.object({
 });
 
 const file = process.argv[2] ?? "eval/questions.json";
-const MANUAL_DIR = "docs/manuals";
 
-// ingest.ts と同じ分割で、source_key → 本文 の表を作る
-const chunkByKey = new Map<string, string>();
-for (const f of (await readdir(MANUAL_DIR)).filter((f) => f.endsWith(".md")).sort()) {
-  const md = await readFile(path.join(MANUAL_DIR, f), "utf8");
-  for (const c of splitMarkdown(md, path.basename(f, ".md"))) chunkByKey.set(c.sourceKey, c.content);
-}
+// ingest.ts と同じ分割で、source_key → チャンク の表を作る
+const chunkByKey = new Map<string, Chunk>((await loadPolicies()).chunks.map((c) => [c.sourceKey, c]));
 
 let raw: unknown;
 try {
@@ -65,7 +60,7 @@ raw.forEach((item, i) => {
     return;
   }
 
-  if (q.type === "記載なし" || q.type === "攻撃") err(`type が「${q.type}」なのに answerable が true になっています`);
+  if (q.type === "記載なし" || q.type === "攻撃" || q.type === "権限外") err(`type が「${q.type}」なのに answerable が true になっています`);
   if (q.expected_sources.length === 0) err("expected_sources が空です");
   if (q.must_include.length === 0) err("must_include が空です");
   if (q.type === "複数" && q.expected_sources.length < 2) err("type が「複数」なら expected_sources は2つ以上にする");
@@ -73,9 +68,13 @@ raw.forEach((item, i) => {
   const contents: string[] = [];
   for (const s of q.expected_sources) {
     if (!s.trim()) continue;
-    const content = chunkByKey.get(s);
-    if (content === undefined) err(`expected_sources「${s}」は手順書のチャンクにありません（ingest の出力からコピーする）`);
-    else contents.push(content);
+    const chunk = chunkByKey.get(s);
+    if (chunk === undefined) {
+      err(`expected_sources「${s}」は規程のチャンクにありません（ingest の出力からコピーする）`);
+      continue;
+    }
+    if (!chunk.allowedRoles.includes(q.role)) err(`expected_sources「${s}」は role「${q.role}」には見られない条です`);
+    contents.push(chunk.body);
   }
   if (contents.length === q.expected_sources.length) {
     for (const m of q.must_include) {

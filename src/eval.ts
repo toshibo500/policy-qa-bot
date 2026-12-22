@@ -5,19 +5,22 @@
 //   npx tsx src/eval.ts --answer --label run1   結果ファイル名に目印を付ける（改善の前後比較用）
 //   npx tsx src/eval.ts --k 3 --k 5 --k 10
 //   npx tsx src/eval.ts --answer --rewrite      質問を LLM で言い換えてから検索する
-//   npx tsx src/eval.ts --answer --rewrite-headings   言い換えのときに手順書の見出し一覧を渡す
+//   npx tsx src/eval.ts --answer --rewrite-headings   言い換えのときに条の見出し一覧を渡す
 //
 // 検索は1問につき1回だけ。上位 depth 件（既定10件）を取り、正解チャンクの順位から各 K の hit を計算する。
 // 回答は K ごとに、上位 K 件を LLM に渡して作らせる。
 // 費用を表示したいときは、環境変数 PRICE_IN / PRICE_OUT に 100万トークンあたりの米ドル単価を入れる
 //   例: docker compose exec -e PRICE_IN=0.4 -e PRICE_OUT=1.6 app npx tsx src/eval.ts --answer
 import { readFile, mkdir, writeFile } from "node:fs/promises";
+import type { Role } from "./lib/chunk.js";
 import { pool } from "./lib/db.js";
 import { search, searchWithRewrite, answer, type SearchHit, type Answer } from "./lib/rag.js";
 
 type Question = {
   id: string;
   question: string;
+  /** 質問するロール。検索はこのロールが見られる条に限る */
+  role: Role;
   type: string;
   answerable: boolean;
   expected_sources: string[];
@@ -95,7 +98,7 @@ function judge(q: Question, hitK: boolean, a: Answer): { verdict: Verdict; missi
 
 const results: Result[] = [];
 try {
-  // --- DB に正解チャンクがあるか（ingest し忘れ・手順書の変更の検知） ---
+  // --- DB に正解チャンクがあるか（ingest し忘れ・規程の変更の検知） ---
   const { rows } = await pool.query<{ source_key: string }>("SELECT source_key FROM chunks");
   const keysInDb = new Set(rows.map((r) => r.source_key));
   const missingKeys = questions.flatMap((q) =>
@@ -113,12 +116,12 @@ try {
     let rewritten: string | undefined;
     let rewriteTokens = { inputTokens: 0, outputTokens: 0 };
     if (withRewrite) {
-      const r = await searchWithRewrite(q.question, depth, { withHeadings });
+      const r = await searchWithRewrite(q.question, q.role, depth, { withHeadings });
       hits = r.hits;
       rewritten = r.rewrite.query;
       rewriteTokens = r.rewrite.usage;
     } else {
-      hits = await search(q.question, depth);
+      hits = await search(q.question, q.role, depth);
     }
     const ranks = q.expected_sources.map((s) => hits.find((h) => h.sourceKey === s)?.rank ?? null);
     const found = ranks.filter((r): r is number => r !== null);
@@ -156,7 +159,7 @@ try {
       ranks,
       firstRank,
       hit,
-      top1: { sourceKey: hits[0].sourceKey, score: hits[0].score },
+      top1: hits[0] ? { sourceKey: hits[0].sourceKey, score: hits[0].score } : { sourceKey: "(なし)", score: 0 },
       rewritten,
       answers,
     });

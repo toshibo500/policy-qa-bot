@@ -1,41 +1,35 @@
-// docs/manuals/*.md を見出しごとに分割し、埋め込んで chunks テーブルに全件入れ直す
-import { readdir, readFile } from "node:fs/promises";
-import path from "node:path";
-import { splitMarkdown, textForEmbedding, type Chunk } from "./lib/chunk.js";
+// docs/policies/*.md を条ごとに分割し、埋め込んで chunks テーブルに全件入れ直す（仕様: docs/ingest.md）
+import { loadPolicies, PolicyError } from "./lib/chunk.js";
 import { pool, SCHEMA_SQL } from "./lib/db.js";
 import { openai, EMBEDDING_MODEL, toVector } from "./lib/openai.js";
 
-const MANUAL_DIR = "docs/manuals";
-
-const files = (await readdir(MANUAL_DIR)).filter((f) => f.endsWith(".md")).sort();
-const chunks: Chunk[] = [];
-for (const f of files) {
-  const md = await readFile(path.join(MANUAL_DIR, f), "utf8");
-  chunks.push(...splitMarkdown(md, path.basename(f, ".md")));
+let loaded: Awaited<ReturnType<typeof loadPolicies>>;
+try {
+  loaded = await loadPolicies();
+} catch (e) {
+  if (!(e instanceof PolicyError)) throw e;
+  console.error(e.message);
+  await pool.end();
+  process.exit(1);
 }
-
-// source_key は評価の正解に使うので、重複は許さない
-const seen = new Set<string>();
-for (const c of chunks) {
-  if (seen.has(c.sourceKey)) throw new Error(`source_key が重複しています: ${c.sourceKey}`);
-  seen.add(c.sourceKey);
-}
+const { policies, chunks } = loaded;
 
 // 全チャンクを1回の API 呼び出しで埋め込む
 const emb = await openai.embeddings.create({
   model: EMBEDDING_MODEL,
-  input: chunks.map(textForEmbedding),
+  input: chunks.map((c) => c.embedText),
 });
 
+// テーブルを作り直して全件入れ直す
 const client = await pool.connect();
 try {
   await client.query("BEGIN");
   await client.query(SCHEMA_SQL);
   for (const [i, c] of chunks.entries()) {
     await client.query(
-      `INSERT INTO chunks (source_key, doc_title, heading, content, embedding)
-       VALUES ($1, $2, $3, $4, $5::vector)`,
-      [c.sourceKey, c.docTitle, c.heading, c.content, toVector(emb.data[i].embedding)],
+      `INSERT INTO chunks (source_key, policy_title, chapter, article_no, article_label, heading, body, allowed_roles, embed_text, embedding)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::vector)`,
+      [c.sourceKey, c.policyTitle, c.chapter, c.articleNo, c.articleLabel, c.heading, c.body, c.allowedRoles, c.embedText, toVector(emb.data[i].embedding)],
     );
   }
   await client.query("COMMIT");
@@ -44,8 +38,9 @@ try {
   throw e;
 } finally {
   client.release();
+  await pool.end();
 }
 
-console.log(`${files.length} 文書 → ${chunks.length} チャンクを登録しました（埋め込みトークン: ${emb.usage.total_tokens}）`);
-for (const c of chunks) console.log(`  - ${c.sourceKey}`);
-await pool.end();
+console.log(`${policies.length} 規程 → ${chunks.length} チャンクを登録しました（埋め込みトークン: ${emb.usage.total_tokens}）`);
+for (const p of policies) console.log(`  - ${p.fileKey}（${p.title}）: ${p.chunks.length}`);
+console.log(`  合計: ${chunks.length}`);
