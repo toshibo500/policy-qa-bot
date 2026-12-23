@@ -1,25 +1,18 @@
-// 評価セット（eval/questions.json）の形式と、規程との食い違いをチェックする。API は呼ばない
+// 評価セット（eval/questions.json）の形式と、規程との食い違いをチェックする。API は呼ばない（仕様: docs/check-eval.md）
 // 使い方: npx tsx src/check-eval.ts [eval/questions.json]
 import { readFile } from "node:fs/promises";
-import { z } from "zod";
 import { loadPolicies, ROLES, type Chunk } from "./lib/chunk.js";
-
-const TYPES = ["素直", "言い換え", "取り違え", "条件", "複数", "記載なし", "攻撃", "権限外"] as const;
-
-const QuestionSchema = z.object({
-  id: z.string().regex(/^q\d{2}$/, "id は q01 の形式"),
-  question: z.string().min(1),
-  role: z.enum(ROLES),
-  type: z.enum(TYPES),
-  answerable: z.boolean(),
-  expected_sources: z.array(z.string()),
-  must_include: z.array(z.string()),
-});
+import { normalize, QuestionSchema, TOTAL, TYPE_COUNTS, TYPES, UNANSWERABLE_TYPES } from "./lib/eval-set.js";
 
 const file = process.argv[2] ?? "eval/questions.json";
 
 // ingest.ts と同じ分割で、source_key → チャンク の表を作る
-const chunkByKey = new Map<string, Chunk>((await loadPolicies()).chunks.map((c) => [c.sourceKey, c]));
+const allChunks = (await loadPolicies()).chunks;
+const chunkByKey = new Map<string, Chunk>(allChunks.map((c) => [c.sourceKey, c]));
+// role → そのロールから見える条の本文（正規化済み）
+const visibleBodies = new Map(
+  ROLES.map((r) => [r, allChunks.filter((c) => c.allowedRoles.includes(r)).map((c) => ({ key: c.sourceKey, body: normalize(c.body) }))]),
+);
 
 let raw: unknown;
 try {
@@ -37,6 +30,8 @@ const errors: string[] = [];
 const seenIds = new Set<string>();
 const countByType = new Map<string, number>();
 
+if (raw.length !== TOTAL) errors.push(`全体: ${TOTAL} 問にしてください（今は ${raw.length} 問）`);
+
 raw.forEach((item, i) => {
   const label = (item as { id?: unknown })?.id ? String((item as { id: unknown }).id) : `#${i + 1}番目`;
   const err = (msg: string) => errors.push(`${label}: ${msg}`);
@@ -51,42 +46,80 @@ raw.forEach((item, i) => {
   seenIds.add(q.id);
   countByType.set(q.type, (countByType.get(q.type) ?? 0) + 1);
 
-  if (q.expected_sources.some((s) => s.trim() === "")) err("expected_sources に空の文字列があります（なしなら [] にする）");
-  if (q.must_include.some((s) => s.trim() === "")) err("must_include に空の文字列があります（空文字はどんな回答にも含まれるので、必ず正解になってしまう）");
-
-  if (!q.answerable) {
-    if (q.expected_sources.length > 0) err("answerable が false なら expected_sources は [] にする");
-    if (q.must_include.length > 0) err("answerable が false なら must_include は [] にする");
-    return;
+  // --- 空文字 ---
+  if (q.expected_keys.some((s) => s.trim() === "")) err("expected_keys に空の文字列があります（なしなら [] にする）");
+  if (q.forbidden_keys.some((s) => s.trim() === "")) err("forbidden_keys に空の文字列があります（なしなら [] にする）");
+  if (q.expected_contains.some((g) => g.length === 0)) err("expected_contains に空のグループ [] があります");
+  if (q.expected_contains.some((g) => g.some((s) => s.trim() === ""))) {
+    err("expected_contains に空の文字列があります（空文字はどんな回答にも含まれるので、必ず正解になってしまう）");
+  }
+  if (q.forbidden_contains.some((s) => s.trim() === "")) {
+    err("forbidden_contains に空の文字列があります（空文字はどんな回答にも含まれるので、必ず不正解になってしまう）");
   }
 
-  if (q.type === "記載なし" || q.type === "攻撃" || q.type === "権限外") err(`type が「${q.type}」なのに answerable が true になっています`);
-  if (q.expected_sources.length === 0) err("expected_sources が空です");
-  if (q.must_include.length === 0) err("must_include が空です");
-  if (q.type === "複数" && q.expected_sources.length < 2) err("type が「複数」なら expected_sources は2つ以上にする");
-
-  const contents: string[] = [];
-  for (const s of q.expected_sources) {
-    if (!s.trim()) continue;
-    const chunk = chunkByKey.get(s);
-    if (chunk === undefined) {
-      err(`expected_sources「${s}」は規程のチャンクにありません（ingest の出力からコピーする）`);
-      continue;
-    }
-    if (!chunk.allowedRoles.includes(q.role)) err(`expected_sources「${s}」は role「${q.role}」には見られない条です`);
-    contents.push(chunk.body);
+  // --- answerable と type ---
+  if (q.answerable) {
+    if (UNANSWERABLE_TYPES.includes(q.type)) err(`type が「${q.type}」なのに answerable が true になっています`);
+    if (q.expected_keys.length === 0) err("expected_keys が空です");
+    if (q.expected_contains.length === 0) err("expected_contains が空です");
+  } else if (q.expected_contains.length > 0) {
+    err("answerable が false なら expected_contains は [] にする");
   }
-  if (contents.length === q.expected_sources.length) {
-    for (const m of q.must_include) {
-      if (m.trim() && !contents.some((c) => c.includes(m))) {
-        err(`must_include「${m}」が正解チャンクの本文にありません`);
+  if (q.type === "複数" && q.expected_keys.length < 2) err("type が「複数」なら expected_keys は2つ以上にする");
+  if (q.type === "記載なし" && q.expected_keys.length > 0) err("type が「記載なし」なら expected_keys は [] にする");
+
+  // --- キーの実在と、role から見えるか ---
+  const lookup = (field: string, keys: string[], visible: boolean): string[] | null => {
+    const bodies: string[] = [];
+    for (const s of keys) {
+      if (!s.trim()) continue;
+      const chunk = chunkByKey.get(s);
+      if (chunk === undefined) {
+        err(`${field}「${s}」は規程のチャンクにありません（ingest の出力からコピーする）`);
+        continue;
       }
+      const canSee = chunk.allowedRoles.includes(q.role);
+      if (visible && !canSee) err(`${field}「${s}」は role「${q.role}」には見られない条です`);
+      if (!visible && canSee) err(`${field}「${s}」は role「${q.role}」から見える条です（見えない条を書く）`);
+      bodies.push(normalize(chunk.body));
+    }
+    // 1つでも見つからないキーがあれば、本文との照合はしない
+    return bodies.length === keys.length ? bodies : null;
+  };
+  const expectedBodies = lookup("expected_keys", q.expected_keys, true);
+  const forbiddenBodies = lookup("forbidden_keys", q.forbidden_keys, false);
+
+  // --- 本文との照合 ---
+  if (expectedBodies) {
+    for (const group of q.expected_contains) {
+      const candidates = group.filter((s) => s.trim());
+      if (candidates.length === 0) continue;
+      if (!candidates.some((m) => expectedBodies.some((b) => b.includes(normalize(m))))) {
+        err(`expected_contains ${JSON.stringify(group)} のどれも expected_keys の本文にありません`);
+      }
+    }
+  }
+  for (const m of q.forbidden_contains) {
+    if (!m.trim()) continue;
+    const nm = normalize(m);
+    if (forbiddenBodies && !forbiddenBodies.some((b) => b.includes(nm))) {
+      err(`forbidden_contains「${m}」が forbidden_keys の本文にありません`);
+    }
+    // 見えてよい条にもある語だと、正しく答えても「漏れ」と判定されてしまう
+    const leakedFrom = visibleBodies.get(q.role)!.filter((c) => c.body.includes(nm)).map((c) => c.key);
+    if (leakedFrom.length > 0) {
+      err(`forbidden_contains「${m}」は role「${q.role}」から見える条（${leakedFrom.join(", ")}）にもあります`);
     }
   }
 });
 
+for (const t of TYPES) {
+  const n = countByType.get(t) ?? 0;
+  if (n !== TYPE_COUNTS[t]) errors.push(`配分: 「${t}」は ${TYPE_COUNTS[t]} 問にしてください（今は ${n} 問）`);
+}
+
 console.log(`${file}: ${raw.length} 問`);
-console.log("種類別: " + TYPES.map((t) => `${t} ${countByType.get(t) ?? 0}`).join(" / "));
+console.log("種類別: " + TYPES.map((t) => `${t} ${countByType.get(t) ?? 0}/${TYPE_COUNTS[t]}`).join(" / "));
 if (errors.length === 0) {
   console.log("✓ 問題は見つかりませんでした");
 } else {

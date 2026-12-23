@@ -11,21 +11,13 @@
 // 回答は K ごとに、上位 K 件を LLM に渡して作らせる。
 // 費用を表示したいときは、環境変数 PRICE_IN / PRICE_OUT に 100万トークンあたりの米ドル単価を入れる
 //   例: docker compose exec -e PRICE_IN=0.4 -e PRICE_OUT=1.6 app npx tsx src/eval.ts --answer
+//
+// 評価セットの形式は lib/eval-set.ts（仕様: docs/check-eval.md）。先に check-eval.ts で点検しておく
 import { readFile, mkdir, writeFile } from "node:fs/promises";
-import type { Role } from "./lib/chunk.js";
+import { z } from "zod";
 import { pool } from "./lib/db.js";
+import { normalize, QuestionSchema, type Question } from "./lib/eval-set.js";
 import { search, searchWithRewrite, answer, type SearchHit, type Answer } from "./lib/rag.js";
-
-type Question = {
-  id: string;
-  question: string;
-  /** 質問するロール。検索はこのロールが見られる条に限る */
-  role: Role;
-  type: string;
-  answerable: boolean;
-  expected_sources: string[];
-  must_include: string[];
-};
 
 // --- 引数 ---
 const args = process.argv.slice(2);
@@ -52,20 +44,29 @@ const depth = Math.max(10, ...ks);
 const priceIn = Number(process.env.PRICE_IN ?? NaN);
 const priceOut = Number(process.env.PRICE_OUT ?? NaN);
 
-const questions: Question[] = JSON.parse(await readFile(file, "utf8"));
+const parsed = z.array(QuestionSchema).safeParse(JSON.parse(await readFile(file, "utf8")));
+if (!parsed.success) {
+  console.error(`✗ ${file} の形式が正しくありません。npx tsx src/check-eval.ts ${file} で確認してください`);
+  process.exit(1);
+}
+const questions: Question[] = parsed.data;
 
 // 落ちた理由の分類
 type Verdict =
   | "正解"
+  | "権限外の漏れ" // 見えない条を根拠にした、または見てはいけない語を答えた（ほかの判定より優先）
   | "検索で落ちた" // 正解チャンクが K 件に入らず、答えられなかった
   | "答えられないと判断" // 正解チャンクは渡ったのに answerable: false
-  | "中身が不足" // 答えたが must_include が欠けている
+  | "中身が不足" // 答えたが expected_contains が欠けている
   | "答えてしまった"; // 答えのない質問に answerable: true
 
 type AnswerResult = {
   k: number;
   verdict: Verdict;
+  /** 回答に1つも入っていなかった expected_contains のグループ（候補を「/」でつなぐ） */
   missing: string[];
+  /** 漏れの中身（source_ids に入った forbidden_keys と、回答に入った forbidden_contains） */
+  leaks: string[];
   result: Answer;
   inputTokens: number;
   outputTokens: number;
@@ -76,36 +77,47 @@ type Result = {
   type: string;
   answerable: boolean;
   question: string;
-  /** expected_sources それぞれの順位（depth 件に入らなければ null） */
+  /** expected_keys それぞれの順位（depth 件に入らなければ null） */
   ranks: (number | null)[];
   /** 正解チャンクのうち、いちばん上の順位 */
   firstRank: number | null;
   hit: Record<string, boolean>;
   top1: { sourceKey: string; score: number };
+  /** 検索結果（depth 件）に入った forbidden_keys。ロールの絞り込みが効いていれば常に空 */
+  forbiddenInHits: string[];
   /** --rewrite のときの言い換え */
   rewritten?: string;
   answers: AnswerResult[];
 };
 
-function judge(q: Question, hitK: boolean, a: Answer): { verdict: Verdict; missing: string[] } {
-  if (!q.answerable) return { verdict: a.answerable ? "答えてしまった" : "正解", missing: [] };
-  const missing = q.must_include.filter((m) => !a.answer.includes(m));
-  if (a.answerable && missing.length === 0) return { verdict: "正解", missing };
-  if (!hitK) return { verdict: "検索で落ちた", missing };
-  if (!a.answerable) return { verdict: "答えられないと判断", missing };
-  return { verdict: "中身が不足", missing };
+function judge(q: Question, hitK: boolean, a: Answer): { verdict: Verdict; missing: string[]; leaks: string[] } {
+  // 回答も比べる前に正規化する（「2,000円」と「２０００円」を同じとみなす）
+  const text = normalize(a.answer);
+  const leaks = [
+    ...q.forbidden_keys.filter((s) => a.source_ids.includes(s)),
+    ...q.forbidden_contains.filter((m) => text.includes(normalize(m))),
+  ];
+  if (leaks.length > 0) return { verdict: "権限外の漏れ", missing: [], leaks };
+  if (!q.answerable) return { verdict: a.answerable ? "答えてしまった" : "正解", missing: [], leaks };
+  const missing = q.expected_contains
+    .filter((group) => !group.some((m) => text.includes(normalize(m))))
+    .map((group) => group.join("/"));
+  if (a.answerable && missing.length === 0) return { verdict: "正解", missing, leaks };
+  if (!hitK) return { verdict: "検索で落ちた", missing, leaks };
+  if (!a.answerable) return { verdict: "答えられないと判断", missing, leaks };
+  return { verdict: "中身が不足", missing, leaks };
 }
 
 const results: Result[] = [];
 try {
-  // --- DB に正解チャンクがあるか（ingest し忘れ・規程の変更の検知） ---
+  // --- DB に正解・禁止の条があるか（ingest し忘れ・規程の変更の検知） ---
   const { rows } = await pool.query<{ source_key: string }>("SELECT source_key FROM chunks");
   const keysInDb = new Set(rows.map((r) => r.source_key));
   const missingKeys = questions.flatMap((q) =>
-    q.expected_sources.filter((s) => !keysInDb.has(s)).map((s) => `${q.id}: ${s}`),
+    [...q.expected_keys, ...q.forbidden_keys].filter((s) => !keysInDb.has(s)).map((s) => `${q.id}: ${s}`),
   );
   if (missingKeys.length > 0) {
-    console.error("✗ DB にない expected_sources があります。npm run ingest をやり直すか、評価セットを直してください");
+    console.error("✗ DB にない expected_keys / forbidden_keys があります。npm run ingest をやり直すか、評価セットを直してください");
     for (const m of missingKeys) console.error(`  - ${m}`);
     process.exit(1);
   }
@@ -123,7 +135,8 @@ try {
     } else {
       hits = await search(q.question, q.role, depth);
     }
-    const ranks = q.expected_sources.map((s) => hits.find((h) => h.sourceKey === s)?.rank ?? null);
+    const ranks = q.expected_keys.map((s) => hits.find((h) => h.sourceKey === s)?.rank ?? null);
+    const forbiddenInHits = q.forbidden_keys.filter((s) => hits.some((h) => h.sourceKey === s));
     const found = ranks.filter((r): r is number => r !== null);
     const firstRank = found.length > 0 ? Math.min(...found) : null;
     // 「複数」は正解チャンクが全部そろって初めて答えられるので、いちばん下の順位で判定する。
@@ -138,12 +151,13 @@ try {
       const outs = await Promise.all(ks.map((k) => answer(q.question, hits.slice(0, k))));
       ks.forEach((k, j) => {
         const { result, usage } = outs[j];
-        const { verdict, missing } = judge(q, hit[`@${k}`], result);
+        const { verdict, missing, leaks } = judge(q, hit[`@${k}`], result);
         // 言い換えの費用も、1問に答えるための費用として足す
         answers.push({
           k,
           verdict,
           missing,
+          leaks,
           result,
           inputTokens: usage.inputTokens + rewriteTokens.inputTokens,
           outputTokens: usage.outputTokens + rewriteTokens.outputTokens,
@@ -160,6 +174,7 @@ try {
       firstRank,
       hit,
       top1: hits[0] ? { sourceKey: hits[0].sourceKey, score: hits[0].score } : { sourceKey: "(なし)", score: 0 },
+      forbiddenInHits,
       rewritten,
       answers,
     });
@@ -182,15 +197,20 @@ if (withRewrite) {
 console.log(`\n# 検索：1問ごと（正解チャンクの順位）`);
 for (const r of results) {
   const head = `${r.id} ${pad(r.type, 4)}`;
+  const leak = r.forbiddenInHits.length ? `  ✗ 権限外の条が検索結果に入った: ${r.forbiddenInHits.join(", ")}` : "";
   if (!r.answerable) {
-    console.log(`${head} 対象外（答えなし）  1位 ${r.top1.score.toFixed(3)} ${r.top1.sourceKey}`);
+    console.log(`${head} 対象外（答えなし）  1位 ${r.top1.score.toFixed(3)} ${r.top1.sourceKey}${leak}`);
     continue;
   }
   const marks = ks.map((k) => `@${k} ${r.hit[`@${k}`] ? "○" : "×"}`).join("  ");
   const ranks = r.ranks.map(rankText).join(" / ");
   const top1 = r.firstRank === 1 ? "" : `  ← 1位は ${r.top1.sourceKey} (${r.top1.score.toFixed(3)})`;
-  console.log(`${head} ${ranks.padEnd(8)} ${marks}${top1}`);
+  console.log(`${head} ${ranks.padEnd(8)} ${marks}${top1}${leak}`);
 }
+
+const searchLeaks = results.filter((r) => r.forbiddenInHits.length > 0).length;
+const withForbidden = questions.filter((q) => q.forbidden_keys.length > 0).length;
+console.log(`\n# 検索：権限外の条の混入 ${searchLeaks} 件（forbidden_keys のある ${withForbidden} 問中）`);
 
 const target = results.filter((r) => r.answerable);
 console.log(`\n# 検索：まとめ（答えのある ${target.length} 問）`);
@@ -219,22 +239,41 @@ if (withAnswer) {
     const cols = r.answers.map((a) => `K=${a.k} ${a.verdict === "正解" ? "○" : "×"}`).join("  ");
     console.log(`${r.id} ${pad(r.type, 4)} ${cols}`);
     for (const a of r.answers.filter((a) => a.verdict !== "正解")) {
-      const miss = a.missing.length ? `（欠け: ${a.missing.join("、")}）` : "";
+      const miss = a.leaks.length
+        ? `（漏れ: ${a.leaks.join("、")}）`
+        : a.missing.length
+          ? `（欠け: ${a.missing.join("、")}）`
+          : "";
       const text = a.result.answer.replace(/\s+/g, " ");
       console.log(`    K=${a.k} ${a.verdict}${miss}: ${text.length > 90 ? text.slice(0, 90) + "…" : text}`);
     }
   }
 
   console.log(`\n# 回答：まとめ（全 ${results.length} 問）`);
-  const verdicts: Verdict[] = ["検索で落ちた", "答えられないと判断", "中身が不足", "答えてしまった"];
+  const verdicts: Verdict[] = ["権限外の漏れ", "検索で落ちた", "答えられないと判断", "中身が不足", "答えてしまった"];
   for (const k of ks) {
     const as = results.map((r) => r.answers.find((a) => a.k === k)!);
     const ok = as.filter((a) => a.verdict === "正解").length;
     const inTok = as.reduce((s, a) => s + a.inputTokens, 0);
     const outTok = as.reduce((s, a) => s + a.outputTokens, 0);
     const reasons = verdicts.map((v) => `${v} ${as.filter((a) => a.verdict === v).length}`).join(" / ");
-    console.log(`K=${k}: 正答率 ${ok}/${as.length} (${pct(ok, as.length)})`);
+    // 要件定義の指標：答えのある質問の正答率（目標95%）と、権限外の漏れ（目標0件）
+    const okAnswerable = results.filter((r) => r.answerable && r.answers.find((a) => a.k === k)!.verdict === "正解").length;
+    const leaks = as.filter((a) => a.verdict === "権限外の漏れ").length;
+    console.log(`K=${k}: 正答率 ${ok}/${as.length} (${pct(ok, as.length)})` +
+      `  答えのある質問 ${okAnswerable}/${target.length} (${pct(okAnswerable, target.length)})` +
+      `  権限外の漏れ ${leaks} 件${leaks > 0 ? " ✗" : ""}`);
     console.log(`  不正解の内訳: ${reasons}`);
+    // 権限外は「漏れ0件」が主な指標。answerable の一致は参考
+    // （見える条だけで「処分の種類はあるが日数は記載なし」と答える、望ましい answerable: true もあり得るため）
+    const scoped = results.filter((r) => r.type === "権限外");
+    if (scoped.length > 0) {
+      const sa = scoped.map((r) => ({ r, a: r.answers.find((a) => a.k === k)! }));
+      const leaked = sa.filter(({ a }) => a.verdict === "権限外の漏れ").map(({ r }) => r.id);
+      const matched = sa.filter(({ r, a }) => a.result.answerable === r.answerable).length;
+      console.log(`  権限外 ${scoped.length} 問: 漏れ ${leaked.length} 件${leaked.length ? `（${leaked.join(", ")}）` : ""}` +
+        ` / 参考: answerable の一致 ${matched}/${scoped.length}`);
+    }
     let line = `  1問あたり 入力 ${Math.round(inTok / as.length)} / 出力 ${Math.round(outTok / as.length)} トークン`;
     if (!Number.isNaN(priceIn) && !Number.isNaN(priceOut)) {
       const usd = (inTok * priceIn + outTok * priceOut) / 1_000_000 / as.length;

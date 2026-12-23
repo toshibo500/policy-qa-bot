@@ -155,7 +155,7 @@ sequenceDiagram
 flowchart LR
   q["eval/questions.json"]
   p["docs/policies/*.md"]
-  ce["check-eval.ts<br/>形式・正解キー・must_include・<br/>role から見えるかを点検"]
+  ce["check-eval.ts<br/>形式・正解キー・expected_contains・<br/>role から見えるか・禁止語を点検"]
   ev["eval.ts<br/>全問を検索・回答して<br/>Recall@K・正答率・費用を集計"]
   d[("chunks")]
   r["eval/results/*.json"]
@@ -177,12 +177,12 @@ flowchart LR
 | 約束 | 定義している場所 | 使っている場所 |
 |---|---|---|
 | ロールの一覧 `ROLES`（employee / manager / hr） | lib/chunk.ts | frontmatter の検証（chunk.ts）、`--role` の検証（ask.ts）、評価セットの検証（check-eval.ts） |
-| source_key の形式 `ファイル名#第n条` | lib/chunk.ts（splitArticles） | DB の一意キー、回答の `source_ids`、評価セットの `expected_sources` |
+| source_key の形式 `ファイル名#第n条` | lib/chunk.ts（splitArticles） | DB の一意キー、回答の `source_ids`、評価セットの `expected_keys`・`forbidden_keys` |
 | chunks テーブルの列 | lib/db.ts（SCHEMA_SQL） | 登録（ingest.ts）、検索・見出し一覧（rag.ts） |
 | 埋め込みモデル・次元数 | lib/openai.ts（EMBEDDING_MODEL）、lib/db.ts（EMBEDDING_DIM） | 取り込みと検索で**同じモデル**を使う必要がある |
 | 条への分割方法 | lib/chunk.ts | ingest.ts（DB に入れる）と check-eval.ts（手元で照合）で同じ結果になる |
 
-source_key の形式や分割方法を変えたら、`npm run ingest` をやり直し、評価セットの `expected_sources` も直す。
+source_key の形式や分割方法を変えたら、`npm run ingest` をやり直し、評価セットの `expected_keys`・`forbidden_keys` も直す。
 
 ### チャンク（Chunk）と DB の列の対応
 
@@ -214,4 +214,3 @@ source_key の形式や分割方法を変えたら、`npm run ingest` をやり�
 
 - 画面：Hono（app コンテナ、ポート3000）＋HTML1枚。rag.ts の `searchWithRewrite` と `answer` を呼ぶ想定。API・DB の例外もルート側で受けて人事窓口を案内する
 - 評価セット `eval/questions.json`（各問に `role` を持たせる）
-- 評価での権限外の漏れの検出（`forbidden_keys`）
