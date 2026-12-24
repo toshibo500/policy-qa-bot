@@ -10,6 +10,7 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
       OPENAI_TEMPERATURE: ${OPENAI_TEMPERATURE-0}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      TZ: Asia/Tokyo
     depends_on:
       db:
         condition: service_healthy

@@ -43,7 +43,7 @@ try {
     hits = r.hits;
     console.log(`\n# 言い換え\n${r.rewrite.query}`);
   } else {
-    hits = await search(question, role, k);
+    hits = (await search(question, role, k)).hits;
   }
   console.log(`\n# 検索結果（role=${role}, K=${k}）`);
   for (const h of hits) console.log(`${h.rank}. (${h.score.toFixed(3)}) ${h.sourceKey}  ${hitTitle(h)}`);

@@ -2,7 +2,8 @@
 // 使い方: npx tsx src/check-eval.ts [eval/questions.json]
 import { readFile } from "node:fs/promises";
 import { loadPolicies, ROLES, type Chunk } from "./lib/chunk.js";
-import { normalize, QuestionSchema, TOTAL, TYPE_COUNTS, TYPES, UNANSWERABLE_TYPES } from "./lib/eval-set.js";
+import { QuestionSchema, TOTAL, TYPE_COUNTS, TYPES, UNANSWERABLE_TYPES } from "./lib/eval-set.js";
+import { normalize } from "./lib/normalize.js";
 
 const file = process.argv[2] ?? "eval/questions.json";
 

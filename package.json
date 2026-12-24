@@ -6,6 +6,8 @@
   "scripts": {
     "ingest": "tsx src/ingest.ts",
     "ask": "tsx src/ask.ts",
+    "eval": "tsx src/eval.ts",
+    "check-eval": "tsx src/check-eval.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

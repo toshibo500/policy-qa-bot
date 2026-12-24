@@ -25,9 +25,14 @@ export const hitTitle = (h: SearchHit) => `${h.policyTitle} > ${h.chapter} > ${h
 
 /**
  * 質問を埋め込み、似ているチャンクを上位 k 件返す。
- * role が allowed_roles に含まれない条は検索の対象に入れない（LLM に渡さない）
+ * role が allowed_roles に含まれない条は検索の対象に入れない（LLM に渡さない）。
+ * embeddingTokens は埋め込みに使ったトークン数（費用の計算用）
  */
-export async function search(question: string, role: Role, k: number): Promise<SearchHit[]> {
+export async function search(
+  question: string,
+  role: Role,
+  k: number,
+): Promise<{ hits: SearchHit[]; embeddingTokens: number }> {
   const emb = await openai.embeddings.create({ model: EMBEDDING_MODEL, input: question });
   const { rows } = await pool.query<{
     source_key: string;
@@ -47,7 +52,7 @@ export async function search(question: string, role: Role, k: number): Promise<S
       LIMIT $2`,
     [toVector(emb.data[0].embedding), k, role],
   );
-  return rows.map((r, i) => ({
+  const hits = rows.map((r, i) => ({
     rank: i + 1,
     sourceKey: r.source_key,
     policyTitle: r.policy_title,
@@ -58,6 +63,7 @@ export async function search(question: string, role: Role, k: number): Promise<S
     body: r.body,
     score: Number(r.score),
   }));
+  return { hits, embeddingTokens: emb.usage?.prompt_tokens ?? 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -140,10 +146,10 @@ export async function searchWithRewrite(
   role: Role,
   k: number,
   opts: RewriteOptions = {},
-): Promise<{ hits: SearchHit[]; rewrite: Rewrite }> {
+): Promise<{ hits: SearchHit[]; embeddingTokens: number; rewrite: Rewrite }> {
   const rewrite = await rewriteQuery(question, role, opts);
-  const hits = await search(`${question}\n${rewrite.query}`, role, k);
-  return { hits, rewrite };
+  const { hits, embeddingTokens } = await search(`${question}\n${rewrite.query}`, role, k);
+  return { hits, embeddingTokens, rewrite };
 }
 
 // ---------------------------------------------------------------------------
